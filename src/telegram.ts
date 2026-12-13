@@ -102,6 +102,67 @@ async function telegram(method: string, payload: Record<string, any>) {
   }
   throw new HttpError(502, 'Telegram notification could not be sent');
 }
+// The cloud Bot API rejects multipart uploads over 50 MB; keep a margin for the form overhead.
+export const TELEGRAM_UPLOAD_LIMIT = 49 * 1024 * 1024;
+const LINK_TTL_SECONDS = 7 * 24 * 3600;
+
+async function telegramUpload(method: string, fields: Record<string, string>, field: string, file: Blob, fileName: string) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw new HttpError(503, 'Telegram не настроен');
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.append(key, value);
+  form.append(field, file, fileName);
+  const result = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
+    method: 'POST', body: form, signal: AbortSignal.timeout(300_000),
+  });
+  const data = await result.json();
+  if (result.ok && data.ok) return data.result;
+  throw new HttpError(502, safeTelegramError(new Error(`Telegram ${method}: ${data.error_code ?? result.status} — ${data.description || 'Unknown error'}`)));
+}
+
+/** Sends a task's submitted files into the chat as documents; files Telegram can't take arrive as download links. */
+export async function sendSubmissionFiles(admin: SupabaseClient, chatId: number | string, taskId: string, replyTo?: number) {
+  const { data: files, error } = await admin.from('task_attachments')
+    .select('file_name,file_path,file_size').eq('task_id', taskId).like('file_path', '%/submissions/%').order('created_at');
+  if (error) throw error;
+  const replyParameters = replyTo ? { message_id: replyTo, allow_sending_without_reply: true } : undefined;
+  const reply = replyParameters ? { reply_parameters: replyParameters } : {};
+  if (!files?.length) {
+    await telegram('sendMessage', { chat_id: chatId, text: 'В задаче нет сданных файлов.', ...reply });
+    return { sent: 0, links: 0 };
+  }
+  let sent = 0;
+  const links: string[] = [];
+  for (const file of files) {
+    // Unknown size could be gigabytes: never pull it into memory, send a link instead.
+    if (file.file_size != null && file.file_size <= TELEGRAM_UPLOAD_LIMIT) {
+      try {
+        const download = await admin.storage.from('task-files').download(file.file_path);
+        if (download.error) throw download.error;
+        if (download.data.size <= TELEGRAM_UPLOAD_LIMIT) {
+          const fields: Record<string, string> = { chat_id: String(chatId) };
+          if (replyParameters) fields.reply_parameters = JSON.stringify(replyParameters);
+          await telegramUpload('sendDocument', fields, 'document', download.data, file.file_name);
+          sent++;
+          continue;
+        }
+      } catch (e: unknown) {
+        console.warn('Telegram file upload fell back to a link: ' + safeTelegramError(e));
+      }
+    }
+    const signed = await admin.storage.from('task-files').createSignedUrl(file.file_path, LINK_TTL_SECONDS, { download: file.file_name });
+    if (signed.error) throw signed.error;
+    links.push('⬇️ <a href="' + escapeHtml(signed.data.signedUrl) + '">' + escapeHtml(file.file_name) + '</a>');
+  }
+  if (links.length) {
+    await telegram('sendMessage', {
+      chat_id: chatId, parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...reply,
+      text: '📦 Файлы больше 50 МБ Telegram не даёт отправить ботом. Ссылки на скачивание (действуют 7 дней):\n\n' + links.join('\n'),
+    });
+  }
+  return { sent, links: links.length };
+}
+
 async function targets(admin: SupabaseClient, designerId: string | null, personal: boolean) {
   if (personal) {
     const { data, error } = await admin.from('site_settings').select('value').eq('key', 'telegram_chat_id');
@@ -144,12 +205,15 @@ export async function notify(name: string, body: any, access: Access, config: Co
   if (name === 'notify-telegram-new-task' && !['admin','teamlead'].includes(access.role)) throw new HttpError(403, 'Недостаточно прав');
   if (name === 'notify-telegram' && task.status !== 'review') throw new HttpError(409, 'Задача не на проверке');
   if (name === 'notify-telegram-status' && task.status !== 'corrections') throw new HttpError(409, 'Задача не на правках');
+  if (name === 'notify-telegram-hold' && task.status !== 'on_hold') throw new HttpError(409, 'Задача не на холде');
   const asBuyer = access.role === 'buyer' || (access.role === 'admin' && message?.as_buyer === true);
-  const personal = name === 'notify-telegram' || (name === 'notify-telegram-chat' && !asBuyer);
+  // On Hold goes to the same admin/teamlead chats as Review.
+  const personal = name === 'notify-telegram' || name === 'notify-telegram-hold' || (name === 'notify-telegram-chat' && !asBuyer);
   const chatIds = await targets(admin, designerId, personal);
   const headings: Record<string, string> = {
     'notify-telegram': '📋 Задача на проверку', 'notify-telegram-new-task': '🆕 Новая задача',
     'notify-telegram-status': '🔄 Задача отправлена на правки', 'notify-telegram-chat': '💬 Новое сообщение',
+    'notify-telegram-hold': '⏸️ Задача поставлена на холд',
   };
   const link = task?.task_code ? config.appUrl + '/task/' + encodeURIComponent(String(task.task_code).replace('#', '')) : config.appUrl + '/chats';
   const text = formatNotification({
@@ -169,6 +233,7 @@ export async function notify(name: string, body: any, access: Access, config: Co
       { text: '🔄 На правки', callback_data: 'corrections:' + task.id },
       { text: '✅ Выполнено', callback_data: 'done:' + task.id },
     ],
+    [{ text: '📥 Скачать файлы', callback_data: 'files:' + task.id }],
     [openButton],
   ] };
   if (!process.env.TELEGRAM_BOT_TOKEN) return { success: true, sent: 0, skipped: 'Telegram not configured' };
@@ -182,6 +247,29 @@ export async function notify(name: string, body: any, access: Access, config: Co
   let sent = 0;
   for (const chat_id of chatIds) { await telegram('sendMessage', { ...payload, chat_id }); sent++; }
   return { success: true, sent };
+}
+
+export async function sendDeferred(admin: SupabaseClient, config: Config, isStopped = () => false) {
+  const { data, error } = await admin.from('telegram_deferred_messages').select('id,chat_ids,text,parse_mode').is('sent_at', null).order('created_at').limit(20);
+  if (error) throw error;
+  for (const row of data ?? []) {
+    for (const chat_id of row.chat_ids ?? []) {
+      if (isStopped()) return;
+      try {
+        await telegram('sendMessage', {
+          chat_id, text: row.text, parse_mode: row.parse_mode,
+          link_preview_options: queuedNotificationPreview(row.text, config.appUrl),
+        });
+      } catch (e: unknown) {
+        // A chat Telegram permanently rejects (400 chat not found, 403 bot kicked) used to block the
+        // whole queue forever. Skip it; transient errors (429, 5xx, network) still retry the row.
+        if (!(e instanceof HttpError && /^Telegram sendMessage: (400|403) /.test(e.message))) throw e;
+        console.warn('Telegram deferred message skipped for chat ' + chat_id + ': ' + e.message);
+      }
+    }
+    const save = await admin.from('telegram_deferred_messages').update({ sent_at: new Date().toISOString() }).eq('id', row.id);
+    if (save.error) throw save.error;
+  }
 }
 
 // One worker/replica only. DB offset survives restarts; delivery is at-least-once.
@@ -203,8 +291,17 @@ export function startTelegramWorker(config: Config) {
           const [action, taskId] = String(cb.data || '').split(':');
           const personalChats = await targets(admin, null, true);
           const authorized = admins.has(String(cb.from?.id)) && personalChats.includes(String(cb.message?.chat?.id));
-          if (!authorized || !uuid(taskId) || !['done','corrections'].includes(action)) {
+          if (!authorized || !uuid(taskId) || !['done','corrections','files'].includes(action)) {
             await telegram('answerCallbackQuery', { callback_query_id: cb.id, text: 'Нет доступа' });
+          } else if (action === 'files') {
+            // Answer first: Telegram expires callbacks long before big uploads finish. Keep the buttons.
+            await telegram('answerCallbackQuery', { callback_query_id: cb.id, text: 'Отправляю файлы…' });
+            // Swallow errors so a failed upload never re-sends the whole batch on the next poll.
+            try { await sendSubmissionFiles(admin, cb.message.chat.id, taskId, cb.message.message_id); }
+            catch (error: unknown) {
+              console.warn('Telegram files failed:', safeTelegramError(error));
+              await telegram('sendMessage', { chat_id: cb.message.chat.id, text: 'Не удалось отправить файлы. Откройте задачу на сайте.' }).catch(() => {});
+            }
           } else {
             const task = await admin.from('tasks').select('completed_at,status').eq('id', taskId).maybeSingle();
             if (task.error) throw task.error;
@@ -239,22 +336,11 @@ export function startTelegramWorker(config: Config) {
         const save = await admin.from('telegram_bot_state').update({ update_offset: update.update_id + 1, updated_at: new Date().toISOString() }).eq('id', 1);
         if (save.error) throw save.error;
       }
-      if (workingHours() && !stopped) {
-        const { data, error } = await admin.from('telegram_deferred_messages').select('id,chat_ids,text,parse_mode').is('sent_at', null).order('created_at').limit(20);
-        if (error) throw error;
-        for (const row of data ?? []) {
-          for (const chat_id of row.chat_ids ?? []) {
-            if (stopped) return;
-            await telegram('sendMessage', {
-              chat_id, text: row.text, parse_mode: row.parse_mode,
-              link_preview_options: queuedNotificationPreview(row.text, config.appUrl),
-            });
-          }
-          const save = await admin.from('telegram_deferred_messages').update({ sent_at: new Date().toISOString() }).eq('id', row.id);
-          if (save.error) throw save.error;
-        }
-      }
     } catch (error: unknown) { console.warn('Telegram worker failed:', safeTelegramError(error)); }
+    // Separate try: a getUpdates failure (e.g. 409 from a second poller) must not stall deferred delivery.
+    try {
+      if (workingHours() && !stopped) await sendDeferred(admin, config, () => stopped);
+    } catch (error: unknown) { console.warn('Telegram deferred queue failed:', safeTelegramError(error)); }
     if (!stopped) timer = setTimeout(tick, 5_000);
   }
   void tick();

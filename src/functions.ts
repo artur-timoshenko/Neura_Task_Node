@@ -92,7 +92,7 @@ export async function runFunction(name: string, body: any, access: Access, confi
     // Do not trust caller-supplied forwarding/country headers as identity metadata.
     return recordVisit(new Request(config.appUrl, { method: 'POST', headers: { Authorization: 'Bearer ' + access.token } }));
   }
-  if (['notify-telegram','notify-telegram-chat','notify-telegram-new-task','notify-telegram-status'].includes(name)) {
+  if (['notify-telegram','notify-telegram-chat','notify-telegram-new-task','notify-telegram-status','notify-telegram-hold'].includes(name)) {
     return Response.json(await notify(name, body, access, config, admin));
   }
   throw new HttpError(404, 'Функция не найдена');

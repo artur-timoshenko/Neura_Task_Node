@@ -1,5 +1,5 @@
 export const CLIENT_ID = 'railway-browser-client';
-const tables = new Set(['action_logs','boards','buyer_chat_messages','buyer_real_names',
+const tables = new Set(['action_logs','boards','buyer_chat_messages','buyer_real_names','designer_days_off',
   'guide_files','guides','profiles','site_settings','task_attachments','task_chat_messages',
   'task_comments','tasks','team_memberships','telegram_group_chats','user_last_visits','user_roles']);
 const rpc = new Set(['log_actions_batch','get_user_stats']);

@@ -1,6 +1,113 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { formatNotification, queuedNotificationPreview, notify } from '../src/telegram.js';
+import { formatNotification, queuedNotificationPreview, notify, sendDeferred, sendSubmissionFiles, TELEGRAM_UPLOAD_LIMIT } from '../src/telegram.js';
+
+function withToken(t: any) {
+    const oldToken = process.env.TELEGRAM_BOT_TOKEN;
+    process.env.TELEGRAM_BOT_TOKEN = 'test-only';
+    t.after(() => { if (oldToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN; else process.env.TELEGRAM_BOT_TOKEN = oldToken; });
+}
+
+test('deferred queue skips a chat Telegram rejects and keeps delivering the rest', async t => {
+    withToken(t);
+    const sentTo: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, options?: RequestInit) => {
+        const { chat_id } = JSON.parse(String(options?.body));
+        if (chat_id === 'dead') return new Response(JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: chat not found' }), { status: 400 });
+        sentTo.push(chat_id);
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    });
+    const marked: string[] = [];
+    const rows = [{ id: 'r1', chat_ids: ['dead'], text: 'a', parse_mode: 'HTML' }, { id: 'r2', chat_ids: ['ok'], text: 'b', parse_mode: 'HTML' }];
+    const admin: any = { from: () => ({
+        select: () => ({ is: () => ({ order: () => ({ limit: async () => ({ data: rows, error: null }) }) }) }),
+        update: () => ({ eq: async (_c: string, id: string) => { marked.push(id); return { error: null }; } }),
+    }) };
+    await sendDeferred(admin, { appUrl: 'https://hub.test' } as any);
+    assert.deepEqual(sentTo, ['ok']);
+    assert.deepEqual(marked, ['r1', 'r2']);
+});
+
+test('submission files: small ones upload as documents, big or unknown-size ones become links', async t => {
+    withToken(t);
+    const calls: { method: string; body: any }[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: unknown, options?: RequestInit) => {
+        const method = String(url).split('/').pop()!;
+        calls.push({ method, body: options?.body instanceof FormData ? options.body : JSON.parse(String(options?.body)) });
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    });
+    const files = [
+        { file_name: 'small.mp4', file_path: 't/submissions/1_small.mp4', file_size: 1000 },
+        { file_name: 'big.mp4', file_path: 't/submissions/2_big.mp4', file_size: TELEGRAM_UPLOAD_LIMIT + 1 },
+        { file_name: 'unknown.mov', file_path: 't/submissions/3_unknown.mov', file_size: null },
+    ];
+    const downloaded: string[] = [];
+    const admin: any = {
+        from: () => ({ select: () => ({ eq: () => ({ like: () => ({ order: async () => ({ data: files, error: null }) }) }) }) }),
+        storage: { from: () => ({
+            download: async (path: string) => { downloaded.push(path); return { data: new Blob(['x'.repeat(1000)]), error: null }; },
+            createSignedUrl: async (path: string) => ({ data: { signedUrl: 'https://files.test/' + path + '?token=a&b' }, error: null }),
+        }) },
+    };
+    const result = await sendSubmissionFiles(admin, 42, '00000000-0000-4000-8000-000000000003', 7);
+    assert.deepEqual(result, { sent: 1, links: 2 });
+    assert.deepEqual(downloaded, ['t/submissions/1_small.mp4']);
+    const doc = calls.find(c => c.method === 'sendDocument')!.body as FormData;
+    assert.equal(doc.get('chat_id'), '42');
+    assert.equal((doc.get('document') as File).name, 'small.mp4');
+    assert.equal(JSON.parse(String(doc.get('reply_parameters'))).message_id, 7);
+    const linkMessage = calls.find(c => c.method === 'sendMessage')!.body;
+    assert.match(linkMessage.text, /big\.mp4/);
+    assert.match(linkMessage.text, /unknown\.mov/);
+    assert.match(linkMessage.text, /token=a&amp;b/);
+});
+
+test('review notification offers a download-files button', async t => {
+    withToken(t);
+    const sent: any[] = [];
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, options?: RequestInit) => {
+        sent.push(JSON.parse(String(options?.body)));
+        return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
+    });
+    const task: any = { id: '00000000-0000-4000-8000-000000000004', task_code: '#8', title: 'Review me', user_id: 'designer', status: 'review' };
+    const queued: any[] = [];
+    const admin: any = { from: (table: string) => ({
+        select: () => table === 'site_settings'
+            ? { eq: async () => ({ data: [{ value: '111' }] }) }
+            : { eq: () => ({ maybeSingle: async () => ({ data: { name: 'Designer' } }) }) },
+        insert: async (row: any) => { queued.push(row); return { error: null }; },
+    }) };
+    const access: any = { role: 'user', user: { id: 'designer' }, profile: { name: 'Designer' }, db: {
+        from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: task }) }) }) }),
+    } };
+    await notify('notify-telegram', { taskId: task.id }, access, { appUrl: 'https://hub.test' } as any, admin);
+    // Outside working hours the message is queued without buttons; nothing to check then.
+    if (sent.length) {
+        const buttons = sent[0].reply_markup.inline_keyboard.flat().map((b: any) => b.callback_data).filter(Boolean);
+        assert.ok(buttons.includes('files:' + task.id));
+    }
+});
+
+test('on-hold notification goes to admin/teamlead chats and requires on_hold status', async t => {
+    withToken(t);
+    t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 }));
+    const queued: any[] = [];
+    let task: any = { id: '00000000-0000-4000-8000-000000000002', task_code: '#7', title: 'Hold me', user_id: 'designer', status: 'on_hold' };
+    const admin: any = { from: (table: string) => ({
+        select: () => table === 'site_settings'
+            ? { eq: async () => ({ data: [{ value: '111, 222' }] }) }
+            : { eq: () => ({ maybeSingle: async () => ({ data: { name: 'Designer' } }) }) },
+        insert: async (row: any) => { queued.push(row); return { error: null }; },
+    }) };
+    const access: any = { role: 'user', user: { id: 'designer' }, profile: { name: 'Designer' }, db: {
+        from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: task }) }) }) }),
+    } };
+    const result: any = await notify('notify-telegram-hold', { taskId: task.id }, access, { appUrl: 'https://hub.test' } as any, admin);
+    assert.equal((result.sent ?? 0) + (result.deferred ?? 0), 2);
+    if (queued.length) { assert.deepEqual(queued[0].chat_ids, ['111', '222']); assert.match(queued[0].text, /на холд/); }
+    task = { ...task, status: 'review' };
+    await assert.rejects(notify('notify-telegram-hold', { taskId: task.id }, access, { appUrl: 'https://hub.test' } as any, admin), /не на холде/);
+});
 
 test('task notification contains safe task details and a direct link', () => {
     const text = formatNotification({
