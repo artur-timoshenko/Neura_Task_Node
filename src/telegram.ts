@@ -2,6 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Config } from './config.js';
 import { clients, type Access } from './access.js';
 import { HttpError, uuid } from './policy.js';
+import { createTaskDownloadUrl, isRailwayTaskFile } from './bucket.js';
 
 export const escapeHtml = (v: unknown) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -121,7 +122,7 @@ async function telegramUpload(method: string, fields: Record<string, string>, fi
 }
 
 /** Sends a task's submitted files into the chat as documents; files Telegram can't take arrive as download links. */
-export async function sendSubmissionFiles(admin: SupabaseClient, chatId: number | string, taskId: string, replyTo?: number) {
+export async function sendSubmissionFiles(admin: SupabaseClient, config: Config, chatId: number | string, taskId: string, replyTo?: number) {
   const { data: files, error } = await admin.from('task_attachments')
     .select('file_name,file_path,file_size').eq('task_id', taskId).like('file_path', '%/submissions/%').order('created_at');
   if (error) throw error;
@@ -134,15 +135,25 @@ export async function sendSubmissionFiles(admin: SupabaseClient, chatId: number 
   let sent = 0;
   const links: string[] = [];
   for (const file of files) {
+    // New files live in the Railway Bucket, older ones are still in Supabase Storage.
+    let url: string;
+    if (isRailwayTaskFile(file.file_path)) {
+      url = await createTaskDownloadUrl(config, file.file_path, file.file_name, LINK_TTL_SECONDS);
+    } else {
+      const signed = await admin.storage.from('task-files').createSignedUrl(file.file_path, LINK_TTL_SECONDS, { download: file.file_name });
+      if (signed.error) throw signed.error;
+      url = signed.data.signedUrl;
+    }
     // Unknown size could be gigabytes: never pull it into memory, send a link instead.
     if (file.file_size != null && file.file_size <= TELEGRAM_UPLOAD_LIMIT) {
       try {
-        const download = await admin.storage.from('task-files').download(file.file_path);
-        if (download.error) throw download.error;
-        if (download.data.size <= TELEGRAM_UPLOAD_LIMIT) {
+        const download = await fetch(url, { signal: AbortSignal.timeout(300_000) });
+        if (!download.ok) throw new Error('Storage HTTP ' + download.status);
+        const content = await download.blob();
+        if (content.size <= TELEGRAM_UPLOAD_LIMIT) {
           const fields: Record<string, string> = { chat_id: String(chatId) };
           if (replyParameters) fields.reply_parameters = JSON.stringify(replyParameters);
-          await telegramUpload('sendDocument', fields, 'document', download.data, file.file_name);
+          await telegramUpload('sendDocument', fields, 'document', content, file.file_name);
           sent++;
           continue;
         }
@@ -150,9 +161,7 @@ export async function sendSubmissionFiles(admin: SupabaseClient, chatId: number 
         console.warn('Telegram file upload fell back to a link: ' + safeTelegramError(e));
       }
     }
-    const signed = await admin.storage.from('task-files').createSignedUrl(file.file_path, LINK_TTL_SECONDS, { download: file.file_name });
-    if (signed.error) throw signed.error;
-    links.push('⬇️ <a href="' + escapeHtml(signed.data.signedUrl) + '">' + escapeHtml(file.file_name) + '</a>');
+    links.push('⬇️ <a href="' + escapeHtml(url) + '">' + escapeHtml(file.file_name) + '</a>');
   }
   if (links.length) {
     await telegram('sendMessage', {
@@ -297,7 +306,7 @@ export function startTelegramWorker(config: Config) {
             // Answer first: Telegram expires callbacks long before big uploads finish. Keep the buttons.
             await telegram('answerCallbackQuery', { callback_query_id: cb.id, text: 'Отправляю файлы…' });
             // Swallow errors so a failed upload never re-sends the whole batch on the next poll.
-            try { await sendSubmissionFiles(admin, cb.message.chat.id, taskId, cb.message.message_id); }
+            try { await sendSubmissionFiles(admin, config, cb.message.chat.id, taskId, cb.message.message_id); }
             catch (error: unknown) {
               console.warn('Telegram files failed:', safeTelegramError(error));
               await telegram('sendMessage', { chat_id: cb.message.chat.id, text: 'Не удалось отправить файлы. Откройте задачу на сайте.' }).catch(() => {});

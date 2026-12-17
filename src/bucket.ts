@@ -107,7 +107,7 @@ export async function createTaskUploadUrl(
   return { path: PREFIX + relativePath, uploadUrl: grant.url, fields: grant.fields };
 }
 
-export async function createTaskDownloadUrl(config: Config, storedPath: string, downloadName?: string) {
+export async function createTaskDownloadUrl(config: Config, storedPath: string, downloadName?: string, expiresIn = DOWNLOAD_TTL_SECONDS) {
   const { client, bucket } = connection(config);
   const command = new GetObjectCommand({
     Bucket: bucket,
@@ -116,7 +116,7 @@ export async function createTaskDownloadUrl(config: Config, storedPath: string, 
       ? `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`
       : undefined,
   });
-  return getSignedUrl(client, command, { expiresIn: DOWNLOAD_TTL_SECONDS });
+  return getSignedUrl(client, command, { expiresIn });
 }
 
 export async function deleteTaskObject(config: Config, storedPath: string) {

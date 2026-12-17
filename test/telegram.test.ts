@@ -32,32 +32,34 @@ test('submission files: small ones upload as documents, big or unknown-size ones
     withToken(t);
     const calls: { method: string; body: any }[] = [];
     t.mock.method(globalThis, 'fetch', async (url: unknown, options?: RequestInit) => {
+        if (!String(url).startsWith('https://api.telegram.org/')) { downloaded.push(new URL(String(url)).pathname); return new Response('x'.repeat(1000)); }
         const method = String(url).split('/').pop()!;
         calls.push({ method, body: options?.body instanceof FormData ? options.body : JSON.parse(String(options?.body)) });
         return new Response(JSON.stringify({ ok: true, result: {} }), { status: 200 });
     });
     const files = [
-        { file_name: 'small.mp4', file_path: 't/submissions/1_small.mp4', file_size: 1000 },
-        { file_name: 'big.mp4', file_path: 't/submissions/2_big.mp4', file_size: TELEGRAM_UPLOAD_LIMIT + 1 },
+        { file_name: 'small.mp4', file_path: 'railway/t/submissions/1_small.mp4', file_size: 1000 },
+        { file_name: 'big.mp4', file_path: 'railway/t/submissions/2_big.mp4', file_size: TELEGRAM_UPLOAD_LIMIT + 1 },
         { file_name: 'unknown.mov', file_path: 't/submissions/3_unknown.mov', file_size: null },
     ];
     const downloaded: string[] = [];
+    const config: any = { appUrl: 'https://hub.test', bucket: { endpoint: 'https://bucket.test', region: 'auto', name: 'files', accessKeyId: 'a', secretAccessKey: 's', forcePathStyle: true } };
     const admin: any = {
         from: () => ({ select: () => ({ eq: () => ({ like: () => ({ order: async () => ({ data: files, error: null }) }) }) }) }),
         storage: { from: () => ({
-            download: async (path: string) => { downloaded.push(path); return { data: new Blob(['x'.repeat(1000)]), error: null }; },
             createSignedUrl: async (path: string) => ({ data: { signedUrl: 'https://files.test/' + path + '?token=a&b' }, error: null }),
         }) },
     };
-    const result = await sendSubmissionFiles(admin, 42, '00000000-0000-4000-8000-000000000003', 7);
+    const result = await sendSubmissionFiles(admin, config, 42, '00000000-0000-4000-8000-000000000003', 7);
     assert.deepEqual(result, { sent: 1, links: 2 });
-    assert.deepEqual(downloaded, ['t/submissions/1_small.mp4']);
+    assert.deepEqual(downloaded, ['/files/task-files/t/submissions/1_small.mp4']);
     const doc = calls.find(c => c.method === 'sendDocument')!.body as FormData;
     assert.equal(doc.get('chat_id'), '42');
     assert.equal((doc.get('document') as File).name, 'small.mp4');
     assert.equal(JSON.parse(String(doc.get('reply_parameters'))).message_id, 7);
     const linkMessage = calls.find(c => c.method === 'sendMessage')!.body;
-    assert.match(linkMessage.text, /big\.mp4/);
+    assert.match(linkMessage.text, /https:\/\/bucket\.test\/files\/task-files\/t\/submissions\/2_big\.mp4/);
+    assert.match(linkMessage.text, /X-Amz-Expires=604800/);
     assert.match(linkMessage.text, /unknown\.mov/);
     assert.match(linkMessage.text, /token=a&amp;b/);
 });
